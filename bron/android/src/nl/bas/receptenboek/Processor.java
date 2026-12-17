@@ -31,6 +31,7 @@ public class Processor {
     static class Job {
         String id;
         String text;
+        String key;                     // what was shared, normalised (to spot doubles)
         List<File> files = new ArrayList<File>();
         List<String> mimes = new ArrayList<String>();
         String status = "busy"; // busy | error
@@ -38,6 +39,15 @@ public class Processor {
         String error;
         String source = "";
         long createdAt = System.currentTimeMillis();
+        int notifId() { return 1000 + (id.hashCode() & 0xfffff); }
+    }
+
+    /** What happened to a share, so the screen can say something sensible. */
+    static class SubmitResult {
+        static final int STARTED = 0, ALREADY_BUSY = 1, RETRIED = 2, ALREADY_SAVED = 3, NOTHING = 4;
+        final int kind;
+        final String recipeId, title;
+        SubmitResult(int kind, String recipeId, String title) { this.kind = kind; this.recipeId = recipeId; this.title = title; }
     }
 
     private static Processor instance;
@@ -45,6 +55,7 @@ public class Processor {
     private final Store store;
     private final ExecutorService pool = Executors.newFixedThreadPool(2);
     private final List<Job> jobs = new ArrayList<Job>();
+    private final File jobsFile, jobsDir;
     private Listener listener;
 
     static synchronized Processor get(Context c) {
@@ -52,11 +63,77 @@ public class Processor {
         return instance;
     }
 
-    private Processor(Context c) { ctx = c; store = Store.get(c); }
+    private Processor(Context c) {
+        ctx = c;
+        store = Store.get(c);
+        jobsFile = new File(c.getFilesDir(), "jobs.json");
+        jobsDir = new File(c.getFilesDir(), "jobs");
+        jobsDir.mkdirs();
+        loadJobs();
+    }
 
     void setListener(Listener l) { listener = l; }
 
-    private void changed() { if (listener != null) listener.onJobsChanged(); }
+    private void changed() {
+        saveJobs();
+        if (listener != null) listener.onJobsChanged();
+    }
+
+    /** Failed shares survive an app restart, so they can still be retried later. */
+    private synchronized void loadJobs() {
+        try {
+            if (!jobsFile.exists()) return;
+            JSONArray a = new JSONArray(new String(Net.readAll(new FileInputStream(jobsFile)), "UTF-8"));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                Job j = new Job();
+                j.id = o.getString("id");
+                j.text = o.optString("text", null);
+                j.key = o.optString("key", null);
+                j.source = o.optString("source");
+                j.createdAt = o.optLong("createdAt", System.currentTimeMillis());
+                JSONArray fs = o.optJSONArray("files"), ms = o.optJSONArray("mimes");
+                boolean filesOk = true;
+                if (fs != null) for (int k = 0; k < fs.length(); k++) {
+                    File f = new File(fs.getString(k));
+                    if (!f.exists()) { filesOk = false; continue; }
+                    j.files.add(f);
+                    j.mimes.add(ms != null && k < ms.length() ? ms.getString(k) : "image/jpeg");
+                }
+                j.status = "error";
+                String err = o.optString("error");
+                // A job that was still running when the app was closed was interrupted, not failed.
+                j.error = "busy".equals(o.optString("status")) || err.isEmpty()
+                        ? "Onderbroken doordat de app werd gesloten. Tik op Opnieuw." : err;
+                if (!filesOk && j.files.isEmpty() && (j.text == null || j.text.trim().isEmpty())) continue;
+                // Forget errors older than two weeks.
+                if (System.currentTimeMillis() - j.createdAt > 14L * 24 * 3600 * 1000) { deleteFiles(j); continue; }
+                jobs.add(j);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void saveJobs() {
+        try {
+            JSONArray a = new JSONArray();
+            for (Job j : jobs) {
+                JSONObject o = new JSONObject();
+                o.put("id", j.id);
+                o.put("text", j.text == null ? "" : j.text);
+                o.put("key", j.key == null ? "" : j.key);
+                o.put("source", j.source);
+                o.put("status", j.status);
+                o.put("error", j.error == null ? "" : j.error);
+                o.put("createdAt", j.createdAt);
+                JSONArray fs = new JSONArray(), ms = new JSONArray();
+                for (int k = 0; k < j.files.size(); k++) { fs.put(j.files.get(k).getPath()); ms.put(j.mimes.get(k)); }
+                o.put("files", fs);
+                o.put("mimes", ms);
+                a.put(o);
+            }
+            Net.writeFile(jobsFile, a.toString().getBytes("UTF-8"));
+        } catch (Exception ignored) {}
+    }
 
     synchronized String jobsJson() {
         JSONArray a = new JSONArray();
@@ -69,19 +146,48 @@ public class Processor {
                 o.put("error", j.error == null ? "" : j.error);
                 o.put("source", j.source);
                 o.put("text", j.text == null ? "" : j.text);
+                o.put("url", firstUrl(j.text) == null ? "" : firstUrl(j.text));
                 o.put("files", j.files.size());
+                o.put("createdAt", j.createdAt);
                 a.put(o);
             }
         } catch (Exception ignored) {}
         return a.toString();
     }
 
-    void submit(String text, final List<Uri> uris, final ContentResolver cr) {
+    synchronized int busyCount() {
+        int n = 0;
+        for (Job j : jobs) if ("busy".equals(j.status)) n++;
+        return n;
+    }
+
+    SubmitResult submit(String text, final List<Uri> uris, final ContentResolver cr) {
+        boolean hasFiles = uris != null && !uris.isEmpty();
+        if ((text == null || text.trim().isEmpty()) && !hasFiles) return new SubmitResult(SubmitResult.NOTHING, null, null);
+        String url = firstUrl(text);
+        String key = hasFiles ? null : shareKey(text);
+
+        // The same link shared twice (double tap, or Android handing us the same share again):
+        // never start a second job for it.
+        if (key != null) {
+            Job same = null;
+            synchronized (this) { for (Job j : jobs) if (key.equals(j.key)) { same = j; break; } }
+            if (same != null) {
+                if ("busy".equals(same.status)) return new SubmitResult(SubmitResult.ALREADY_BUSY, null, null);
+                retry(same.id);
+                return new SubmitResult(SubmitResult.RETRIED, null, null);
+            }
+            JSONObject existing = store.findBySource(key);
+            if (existing != null) {
+                return new SubmitResult(SubmitResult.ALREADY_SAVED, existing.optString("id"), existing.optString("title"));
+            }
+        }
+
         final Job j = new Job();
         j.id = "j" + System.currentTimeMillis() + (int) (Math.random() * 1000);
         j.text = text;
-        String url = firstUrl(text);
-        j.source = url != null ? hostLabel(url) : (uris != null && !uris.isEmpty() ? "Foto/video" : "Tekst");
+        j.key = key;
+        j.source = url != null ? hostLabel(url) : (hasFiles ? "Foto/video" : "Tekst");
         // Copy shared files right away, while we still have permission to read them.
         if (uris != null) {
             for (Uri u : uris) {
@@ -92,7 +198,7 @@ public class Processor {
                         mime = ext != null ? MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) : null;
                     }
                     if (mime == null) mime = "image/jpeg";
-                    File f = new File(ctx.getCacheDir(), j.id + "-" + j.files.size());
+                    File f = new File(jobsDir, j.id + "-" + j.files.size());
                     InputStream in = cr.openInputStream(u);
                     FileOutputStream os = new FileOutputStream(f);
                     byte[] buf = new byte[65536];
@@ -108,6 +214,7 @@ public class Processor {
         synchronized (this) { jobs.add(0, j); }
         changed();
         start(j);
+        return new SubmitResult(SubmitResult.STARTED, null, null);
     }
 
     void retry(String id) {
@@ -116,6 +223,7 @@ public class Processor {
         j.status = "busy";
         j.error = null;
         j.stage = "Opnieuw proberen";
+        Notifier.cancel(ctx, j.notifId());
         changed();
         start(j);
     }
@@ -124,9 +232,12 @@ public class Processor {
         Job j = find(id);
         if (j == null) return;
         synchronized (this) { jobs.remove(j); }
-        for (File f : j.files) f.delete();
+        deleteFiles(j);
+        Notifier.cancel(ctx, j.notifId());
         changed();
     }
+
+    private void deleteFiles(Job j) { for (File f : j.files) f.delete(); }
 
     synchronized boolean hasBusyJobs() {
         for (Job j : jobs) if ("busy".equals(j.status)) return true;
@@ -161,13 +272,13 @@ public class Processor {
                 try {
                     JSONObject r = process(j);
                     synchronized (Processor.this) { jobs.remove(j); }
-                    for (File f : j.files) f.delete();
-                    Notifier.done(ctx, r.optString("id"), r.optString("title"));
+                    deleteFiles(j);
+                    Notifier.done(ctx, j.notifId(), r.optString("id"), r.optString("title"));
                     if (listener != null) listener.onRecipesChanged();
                 } catch (Throwable e) {
                     j.status = "error";
                     j.error = e.getMessage() != null ? e.getMessage() : e.toString();
-                    Notifier.failed(ctx, j.source, j.error);
+                    Notifier.failed(ctx, j.notifId(), j.id, j.source, j.error);
                 }
                 finished();
                 changed();
@@ -177,8 +288,9 @@ public class Processor {
 
     private void stage(Job j, String s) {
         j.stage = s;
-        try { Notifier.updateBusy(ctx, j.source + ": " + s + "…"); } catch (Throwable ignored) {}
-        changed();
+        int n = busyCount();
+        try { Notifier.updateBusy(ctx, (n > 1 ? n + " recepten · " : "") + j.source + ": " + s + "…"); } catch (Throwable ignored) {}
+        if (listener != null) listener.onJobsChanged();
     }
 
     // ---------------------------------------------------------------- main flow
@@ -203,6 +315,7 @@ public class Processor {
         if (apiKey.isEmpty()) throw new Exception("Vul eerst je gratis Gemini API-sleutel in bij Instellingen.");
 
         Material m = new Material();
+        Exception fetchError = null;
         String text = j.text == null ? "" : j.text.trim();
         String url = firstUrl(text);
         if (url != null) {
@@ -217,6 +330,7 @@ public class Processor {
                 else if (host.contains("tiktok.com")) tiktok(url, m);
                 else website(url, m);
             } catch (Exception e) {
+                fetchError = e;
                 m.notes.append("(Ophalen van de link lukte niet helemaal: ").append(e.getMessage()).append(")\n");
             }
             if (!rest.isEmpty()) m.parts.put(textPart("Gedeelde tekst bij de link:\n" + rest));
@@ -243,8 +357,14 @@ public class Processor {
             }
         }
 
-        if (m.parts.length() == 0 && m.mediaParts.length() == 0)
+        if (m.parts.length() == 0 && m.mediaParts.length() == 0) {
+            // Say why: before 1.5 a failed download ended up here as the confusing "nothing to process".
+            if (fetchError != null) throw fetchError instanceof java.io.IOException
+                    ? new Exception("Geen verbinding met " + j.source + ". Controleer je internet en tik op Opnieuw.")
+                    : fetchError;
+            if (url != null) throw new Exception("Op deze link stond niets wat de app kon lezen. Probeer een screenshot van het recept te delen.");
             throw new Exception("Er was niets om te verwerken. Deel een link, tekst, foto of video.");
+        }
 
         if (m.notes.length() > 0) m.parts.put(textPart(m.notes.toString()));
         m.parts.put(textPart("Haal hieruit het recept en schrijf het in het Nederlands volgens het schema."));
@@ -400,13 +520,38 @@ public class Processor {
                 Net.Response r = Net.get("https://www.instagram.com/p/" + code + "/", null, 8 << 20);
                 String html = r.text();
                 String desc = meta(html, "og:description");
-                if (caption == null && desc != null) {
+                if (caption == null && desc != null && !isLoginWall(desc)) {
                     Matcher c = Pattern.compile(":\\s*\"(.*)\"\\s*$", Pattern.DOTALL).matcher(desc);
                     caption = c.find() ? c.group(1) : desc;
                 }
                 if (image == null) image = meta(html, "og:image");
                 if (video == null) video = meta(html, "og:video");
             } catch (Exception ignored) {}
+        }
+
+        // 4) Still no caption: open the post in an invisible browser, the way a person would see it.
+        //    Instagram often refuses the quick requests above (especially after a few shares in a row),
+        //    but still shows the post to a real browser.
+        if (caption == null) {
+            stage(j, "Post openen zoals in een browser");
+            String[] pages = { "https://www.instagram.com/p/" + code + "/embed/captioned/", "https://www.instagram.com/p/" + code + "/" };
+            for (String page : pages) {
+                if (caption != null) break;
+                JSONObject b = HeadlessBrowser.read(ctx, page, 25000);
+                if (b == null) continue;
+                String cap = b.optString("caption", "").trim();
+                if (cap.isEmpty() || "null".equals(cap)) {
+                    String desc = b.optString("desc", "");
+                    if (!desc.isEmpty() && !"null".equals(desc)) {
+                        Matcher c = Pattern.compile(":\\s*\"(.*)\"\\s*\\.?\\s*$", Pattern.DOTALL).matcher(desc);
+                        cap = c.find() ? c.group(1) : desc;
+                    }
+                }
+                if (cap != null && cap.length() > 15 && !isLoginWall(cap)) caption = cap;
+                if (image == null) image = nonEmpty(b.optString("image", null));
+                if (video == null) video = nonEmpty(b.optString("video", null));
+                if (m.author.isEmpty()) { String a = nonEmpty(b.optString("author", null)); if (a != null && a.length() < 40) m.author = a.replace("@", ""); }
+            }
         }
 
         if (caption != null) m.parts.put(textPart("Instagram-caption" + (m.author.isEmpty() ? "" : " van @" + m.author) + ":\n" + caption));
@@ -443,7 +588,9 @@ public class Processor {
             } catch (Exception ignored) {}
         }
         if (caption == null && video == null && image == null)
-            throw new Exception("Instagram gaf deze post niet vrij. Log in bij Instagram via Instellingen en probeer opnieuw.");
+            throw new Exception(loggedIn
+                    ? "Instagram gaf deze post nu niet vrij. Dat gebeurt soms als je veel achter elkaar deelt. Wacht een paar minuten en tik op Opnieuw."
+                    : "Instagram gaf deze post niet vrij. Log in bij Instagram via Instellingen (eenmalig) en tik op Opnieuw.");
     }
 
     private void youtube(String url, Material m) throws Exception {
@@ -585,6 +732,36 @@ public class Processor {
         BigInteger id = BigInteger.ZERO;
         for (char c : sc.toCharArray()) id = id.multiply(BigInteger.valueOf(64)).add(BigInteger.valueOf(alphabet.indexOf(c)));
         return id.toString();
+    }
+
+    /** Instagram's "log in to see this" text, which must not be mistaken for a caption. */
+    static boolean isLoginWall(String s) {
+        String l = s.toLowerCase();
+        return l.contains("log in to instagram") || l.contains("create an account or log in") || l.contains("meld je aan bij instagram")
+                || l.contains("log in om") || (l.length() < 140 && (l.contains("log in") || l.contains("inloggen") || l.contains("aanmelden")));
+    }
+
+    static String nonEmpty(String s) { return s == null || s.trim().isEmpty() || "null".equals(s) ? null : s.trim(); }
+
+    /** Normalised form of a shared link, so the same post is recognised even with other tracking parameters. */
+    static String shareKey(String text) {
+        String url = firstUrl(text);
+        if (url == null) {
+            String t = text == null ? "" : text.trim();
+            return t.isEmpty() ? null : "text:" + t.hashCode() + ":" + t.length();
+        }
+        return sourceKey(url);
+    }
+
+    static String sourceKey(String url) {
+        if (url == null || url.isEmpty()) return null;
+        String ig = group(url, "instagram\\.com/(?:[^/?#]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)");
+        if (ig != null) return "instagram:" + ig;
+        String yt = group(url, "(?:youtube\\.com/.*[?&]v=|youtu\\.be/|youtube\\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})");
+        if (yt != null) return "youtube:" + yt;
+        String u = url.replaceFirst("#.*$", "").replaceFirst("^https?://(www\\.|m\\.)?", "");
+        u = u.replaceAll("([?&])(utm_[a-z]+|igsh|igshid|si|fbclid|gclid|ref|feature)=[^&]*", "$1").replaceAll("[?&]+$", "").replaceAll("\\?&+", "?");
+        return u.replaceAll("/+$", "").toLowerCase();
     }
 
     static JSONObject textPart(String t) throws Exception { return new JSONObject().put("text", t); }
