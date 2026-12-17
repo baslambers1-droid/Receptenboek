@@ -93,15 +93,21 @@ public class MainActivity extends Activity {
         setContentView(web);
         web.loadUrl(HOST + "index.html");
         Notifier.channels(this);
-        handleIntent(getIntent());
+        // Only a fresh start handles the share. When Android re-creates the screen (after it was
+        // closed in the background, or when the app is reopened from the recent-apps list) it hands
+        // back the ORIGINAL share again; processing that again caused double, failing recipes.
+        Intent first = getIntent();
+        boolean fromHistory = first != null && (first.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (savedInstanceState == null && !fromHistory) handleIntent(first);
+        setIntent(new Intent(Intent.ACTION_MAIN));
         askNotifications();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        setIntent(intent);
         handleIntent(intent);
+        setIntent(new Intent(Intent.ACTION_MAIN));
     }
 
     WebResourceResponse serve(String path) {
@@ -138,15 +144,28 @@ public class MainActivity extends Activity {
         final String open = intent.getStringExtra("openRecipe");
         if (open != null) {
             intent.removeExtra("openRecipe");
-            js("window.App && App.openRecipeById(" + org.json.JSONObject.quote(open) + ")");
+            js("window.App && App.openRecipeById(" + JSONObject.quote(open) + ")");
+            return;
+        }
+        String retry = intent.getStringExtra("retryJob");
+        if (retry != null) {
+            intent.removeExtra("retryJob");
+            processor.retry(retry);
+            Toast.makeText(this, "Opnieuw proberen…", Toast.LENGTH_SHORT).show();
+            js("window.App && App.showHome()");
+            return;
+        }
+        if (intent.getStringExtra("showJobs") != null) {
+            intent.removeExtra("showJobs");
+            js("window.App && App.showHome()");
             return;
         }
         String action = intent.getAction();
         if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
-        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        String text = null;
+        CharSequence cs = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if (cs != null) text = cs.toString();
         String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
-        if (text == null && intent.getCharSequenceExtra(Intent.EXTRA_TEXT) != null)
-            text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT).toString();
         List<Uri> uris = new ArrayList<Uri>();
         if (Intent.ACTION_SEND.equals(action)) {
             Parcelable p = intent.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -155,21 +174,38 @@ public class MainActivity extends Activity {
             ArrayList<Parcelable> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
             if (list != null) for (Parcelable p : list) if (p instanceof Uri) uris.add((Uri) p);
         }
-        if (uris.isEmpty() && intent.getClipData() != null) {
-            ClipData cd = intent.getClipData();
-            for (int i = 0; i < cd.getItemCount(); i++) if (cd.getItemAt(i).getUri() != null) uris.add(cd.getItemAt(i).getUri());
+        ClipData cd = intent.getClipData();
+        if (cd != null) {
+            for (int i = 0; i < cd.getItemCount(); i++) {
+                ClipData.Item it = cd.getItemAt(i);
+                if (uris.isEmpty() && it.getUri() != null) uris.add(it.getUri());
+                // Some apps only put the link in the clip, not in EXTRA_TEXT.
+                if ((text == null || text.trim().isEmpty()) && it.getText() != null) text = it.getText().toString();
+            }
         }
         String combined = text;
         if (subject != null && text != null && !text.contains(subject)) combined = subject + "\n" + text;
         else if (text == null) combined = subject;
-        if ((combined == null || combined.trim().isEmpty()) && uris.isEmpty()) return;
-        processor.submit(combined, uris, getContentResolver());
-        // Clear so a rotation / re-create does not re-submit.
-        setIntent(new Intent(Intent.ACTION_MAIN));
+        if ((combined == null || combined.trim().isEmpty()) && uris.isEmpty()) {
+            Toast.makeText(this, "Er kwam niets mee met het delen. Probeer het nog eens.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Processor.SubmitResult res = processor.submit(combined, uris, getContentResolver());
+        if (res.kind == Processor.SubmitResult.ALREADY_SAVED) {
+            Toast.makeText(this, "Staat al in je boek: " + res.title, Toast.LENGTH_LONG).show();
+            js("window.App && App.openRecipeById(" + JSONObject.quote(res.recipeId) + ")");
+            return;
+        }
+        if (res.kind == Processor.SubmitResult.ALREADY_BUSY) {
+            Toast.makeText(this, "Dit recept wordt al toegevoegd.", Toast.LENGTH_SHORT).show();
+            moveTaskToBack(true);
+            return;
+        }
         boolean hasKey = !store.prefs().getString("apiKey", "").isEmpty();
         if (canNotify() && hasKey) {
             // Go straight back to the app the recipe was shared from; a notification follows when it's ready.
-            Toast.makeText(this, "Recept wordt op de achtergrond toegevoegd. Je krijgt een melding.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, res.kind == Processor.SubmitResult.RETRIED ? "Opnieuw proberen. Je krijgt een melding."
+                    : "Recept wordt op de achtergrond toegevoegd. Je krijgt een melding.", Toast.LENGTH_LONG).show();
             moveTaskToBack(true);
         } else {
             Toast.makeText(this, "Recept wordt toegevoegd…", Toast.LENGTH_SHORT).show();
@@ -231,7 +267,10 @@ public class MainActivity extends Activity {
                     ClipData cd = data.getClipData();
                     for (int i = 0; i < cd.getItemCount(); i++) uris.add(cd.getItemAt(i).getUri());
                 } else if (data.getData() != null) uris.add(data.getData());
-                if (!uris.isEmpty()) processor.submit(pendingPickText, uris, getContentResolver());
+                if (!uris.isEmpty()) {
+                    processor.submit(pendingPickText, uris, getContentResolver());
+                    js("window.App && App.showHome()");
+                }
                 pendingPickText = null;
             }
         } catch (Exception e) {
@@ -290,7 +329,33 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface public void removeJob(String id) { processor.remove(id); }
 
-        @JavascriptInterface public void submitText(String text) { processor.submit(text, null, getContentResolver()); }
+        /** Returns "started", "busy", "retried", "saved:<id>" or "nothing". */
+        @JavascriptInterface public String submitText(String text) {
+            Processor.SubmitResult r = processor.submit(text, null, getContentResolver());
+            switch (r.kind) {
+                case Processor.SubmitResult.ALREADY_BUSY: return "busy";
+                case Processor.SubmitResult.RETRIED: return "retried";
+                case Processor.SubmitResult.ALREADY_SAVED: return "saved:" + r.recipeId;
+                case Processor.SubmitResult.NOTHING: return "nothing";
+                default: return "started";
+            }
+        }
+
+        @JavascriptInterface public void vibrate(final int ms) {
+            try {
+                android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+                if (v != null) v.vibrate(android.os.VibrationEffect.createOneShot(Math.max(5, Math.min(ms, 2000)), android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } catch (Throwable ignored) {}
+        }
+
+        @JavascriptInterface public String getClipboard() {
+            try {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip().getItemCount() == 0) return "";
+                CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this);
+                return t == null ? "" : t.toString();
+            } catch (Throwable e) { return ""; }
+        }
 
         @JavascriptInterface public void pickImages(final String text) {
             main.post(new Runnable() {

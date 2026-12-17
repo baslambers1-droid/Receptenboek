@@ -82,6 +82,18 @@ public class Store {
         save();
     }
 
+    /** The saved recipe that came from this link (see Processor.sourceKey), or null. */
+    synchronized JSONObject findBySource(String key) {
+        if (key == null || key.startsWith("text:")) return null;
+        for (int i = 0; i < recipes.length(); i++) {
+            JSONObject o = recipes.optJSONObject(i);
+            if (o == null) continue;
+            String src = o.optString("sourceUrl", "");
+            if (!src.isEmpty() && key.equals(Processor.sourceKey(src))) return o;
+        }
+        return null;
+    }
+
     synchronized void delete(String id) {
         JSONArray out = new JSONArray();
         for (int i = 0; i < recipes.length(); i++) {
