@@ -353,3 +353,6 @@ body.has-timers #toast { bottom: calc(var(--tab-h) + 92px); }
 body.has-timers.detail #toast { bottom: 96px; }
 body.has-timers.cooking #toast { bottom: 180px; }
 body.cooking #toast { bottom: 100px; }
+
+.job.waiting { border-color: rgba(242,165,65,.3); }
+.job.waiting .spin { animation: none; border: 0; background: rgba(242,165,65,.15); display: grid; place-items: center; font-size: 12px; }

@@ -160,7 +160,18 @@
 
   function jobsHtml() {
     if (!state.jobs.length) return pasteBar();
-    return `<div class="jobs">${state.jobs.map((j) => j.status === "error" ? `
+    const at = (t) => { const d = new Date(t); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+    return `<div class="jobs">${state.jobs.map((j) => j.status === "waiting" ? `
+      <div class="job waiting">
+        <div class="job-top"><div class="spin">⏳</div>
+          <div class="txt"><b>Wacht op Gemini · ${esc(j.source)}</b>
+            <small>Gemini is nu druk. De app probeert het ${j.nextTry ? "om " + at(j.nextTry) + " " : ""}vanzelf opnieuw, ook als de app dicht is. Je krijgt een melding als het recept erin staat.</small></div></div>
+        <div class="acts">
+          <button class="go" data-retry="${j.id}">Nu proberen</button>
+          ${j.url ? `<button data-url="${esc(j.url)}">Bekijk post</button>` : ""}
+          <button data-remove="${j.id}" aria-label="Weghalen">Weghalen</button>
+        </div>
+      </div>` : j.status === "error" ? `
       <div class="job error">
         <div class="job-top"><div class="spin">!</div>
           <div class="txt"><b>Niet gelukt · ${esc(j.source)}</b><small>${esc(j.error)}</small></div></div>

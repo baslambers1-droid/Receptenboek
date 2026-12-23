@@ -34,7 +34,9 @@ public class Processor {
         String key;                     // what was shared, normalised (to spot doubles)
         List<File> files = new ArrayList<File>();
         List<String> mimes = new ArrayList<String>();
-        String status = "busy"; // busy | error
+        String status = "busy"; // busy | waiting (tries again by itself) | error
+        int autoTries;                  // automatic retries done after "Gemini is busy"
+        long nextTry;                   // when a waiting job is tried again
         String stage = "In de wachtrij";
         String error;
         String source = "";
@@ -49,6 +51,9 @@ public class Processor {
         final String recipeId, title;
         SubmitResult(int kind, String recipeId, String title) { this.kind = kind; this.recipeId = recipeId; this.title = title; }
     }
+
+    /** Minutes to wait before each automatic retry when Gemini is busy: about 4 hours in total. */
+    static final int[] RETRY_MINUTES = {2, 5, 15, 30, 60, 120};
 
     private static Processor instance;
     private final Context ctx;
@@ -70,6 +75,7 @@ public class Processor {
         jobsDir = new File(c.getFilesDir(), "jobs");
         jobsDir.mkdirs();
         loadJobs();
+        scheduleNextRetry();
     }
 
     void setListener(Listener l) { listener = l; }
@@ -100,11 +106,20 @@ public class Processor {
                     j.files.add(f);
                     j.mimes.add(ms != null && k < ms.length() ? ms.getString(k) : "image/jpeg");
                 }
+                j.autoTries = o.optInt("autoTries");
+                j.nextTry = o.optLong("nextTry");
                 j.status = "error";
                 String err = o.optString("error");
+                if ("waiting".equals(o.optString("status")) || "busy".equals(o.optString("status"))) {
+                    // Still waiting, or interrupted because the app was closed: carry on by itself.
+                    j.status = "waiting";
+                    j.stage = "Wacht op Gemini";
+                    if ("busy".equals(o.optString("status"))) { err = "Onderbroken doordat de app werd gesloten."; j.nextTry = System.currentTimeMillis() + 60000; }
+                }
                 // A job that was still running when the app was closed was interrupted, not failed.
                 j.error = "busy".equals(o.optString("status")) || err.isEmpty()
                         ? "Onderbroken doordat de app werd gesloten. Tik op Opnieuw." : err;
+                if ("waiting".equals(j.status)) j.error = err;
                 if (!filesOk && j.files.isEmpty() && (j.text == null || j.text.trim().isEmpty())) continue;
                 // Forget errors older than two weeks.
                 if (System.currentTimeMillis() - j.createdAt > 14L * 24 * 3600 * 1000) { deleteFiles(j); continue; }
@@ -125,6 +140,8 @@ public class Processor {
                 o.put("status", j.status);
                 o.put("error", j.error == null ? "" : j.error);
                 o.put("createdAt", j.createdAt);
+                o.put("autoTries", j.autoTries);
+                o.put("nextTry", j.nextTry);
                 JSONArray fs = new JSONArray(), ms = new JSONArray();
                 for (int k = 0; k < j.files.size(); k++) { fs.put(j.files.get(k).getPath()); ms.put(j.mimes.get(k)); }
                 o.put("files", fs);
@@ -149,6 +166,7 @@ public class Processor {
                 o.put("url", firstUrl(j.text) == null ? "" : firstUrl(j.text));
                 o.put("files", j.files.size());
                 o.put("createdAt", j.createdAt);
+                o.put("nextTry", j.nextTry);
                 a.put(o);
             }
         } catch (Exception ignored) {}
@@ -223,6 +241,7 @@ public class Processor {
         j.status = "busy";
         j.error = null;
         j.stage = "Opnieuw proberen";
+        j.nextTry = 0;
         Notifier.cancel(ctx, j.notifId());
         changed();
         start(j);
@@ -235,6 +254,25 @@ public class Processor {
         deleteFiles(j);
         Notifier.cancel(ctx, j.notifId());
         changed();
+        scheduleNextRetry();
+    }
+
+    /** Starts the waiting jobs whose time has come (called by RetryJobService). */
+    void retryDue() {
+        List<String> due = new ArrayList<String>();
+        synchronized (this) {
+            long now = System.currentTimeMillis() + 30000;
+            for (Job j : jobs) if ("waiting".equals(j.status) && j.nextTry <= now) due.add(j.id);
+        }
+        for (String id : due) retry(id);
+    }
+
+    /** Plans the background retry for the first waiting job, or cancels it when nothing waits. */
+    void scheduleNextRetry() {
+        long next = Long.MAX_VALUE;
+        synchronized (this) { for (Job j : jobs) if ("waiting".equals(j.status)) next = Math.min(next, j.nextTry); }
+        if (next == Long.MAX_VALUE) RetryJobService.cancel(ctx);
+        else RetryJobService.schedule(ctx, next);
     }
 
     private void deleteFiles(Job j) { for (File f : j.files) f.delete(); }
@@ -274,14 +312,28 @@ public class Processor {
                     synchronized (Processor.this) { jobs.remove(j); }
                     deleteFiles(j);
                     Notifier.done(ctx, j.notifId(), r.optString("id"), r.optString("title"));
+                    j.autoTries = 0;
                     if (listener != null) listener.onRecipesChanged();
                 } catch (Throwable e) {
-                    j.status = "error";
-                    j.error = e.getMessage() != null ? e.getMessage() : e.toString();
-                    Notifier.failed(ctx, j.notifId(), j.id, j.source, j.error);
+                    String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                    boolean temporary = (e instanceof Gemini.GeminiException && ((Gemini.GeminiException) e).temporary)
+                            || e instanceof java.io.IOException;
+                    if (temporary && j.autoTries < RETRY_MINUTES.length) {
+                        // Gemini is busy (happens a lot on the free tier): no error, just try again later by itself.
+                        j.status = "waiting";
+                        j.stage = "Wacht op Gemini";
+                        j.error = msg;
+                        j.nextTry = System.currentTimeMillis() + RETRY_MINUTES[j.autoTries] * 60000L;
+                        j.autoTries++;
+                    } else {
+                        j.status = "error";
+                        j.error = temporary ? msg + " De app heeft het een paar uur lang automatisch geprobeerd. Tik later op Opnieuw." : msg;
+                        Notifier.failed(ctx, j.notifId(), j.id, j.source, j.error);
+                    }
                 }
                 finished();
                 changed();
+                scheduleNextRetry();
             }
         });
     }
@@ -375,7 +427,7 @@ public class Processor {
             r = Gemini.extractRecipe(apiKey, model, concat(m.mediaParts, m.parts));
         } catch (Gemini.GeminiException e) {
             // A video Gemini cannot open (private, too long, ...): try again with the rest of the material.
-            if (m.mediaParts.length() > 0 && m.parts.length() > 1 && !e.getMessage().contains("daglimiet")) {
+            if (!e.temporary && m.mediaParts.length() > 0 && m.parts.length() > 1 && !e.getMessage().contains("daglimiet")) {
                 stage(j, "Opnieuw, zonder video");
                 r = Gemini.extractRecipe(apiKey, model, m.parts);
             } else throw e;
