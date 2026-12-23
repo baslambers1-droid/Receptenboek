@@ -21,6 +21,16 @@
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>',
     edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
     share: '<svg viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/><path d="M8.2 10.8l7.6-4.1M8.2 13.2l7.6 4.1"/></svg>',
+    cart: '<svg viewBox="0 0 24 24"><path d="M3.5 4h2.2l2.1 10.2a1.5 1.5 0 0 0 1.5 1.2h8.3a1.5 1.5 0 0 0 1.5-1.1L21 8H6.6"/><circle cx="10" cy="19.5" r="1.4"/><circle cx="17" cy="19.5" r="1.4"/></svg>',
+    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.2 6.2l2.1 2.1M17.7 15.7l2.1 2.1M2.5 12h3M18.5 12h3M4.2 17.8l2.1-2.1M17.7 8.3l2.1-2.1"/></svg>',
+    home: '<svg viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    dice: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><circle cx="9" cy="9" r="1.1" fill="currentColor"/><circle cx="15" cy="15" r="1.1" fill="currentColor"/><circle cx="15" cy="9" r="1.1" fill="currentColor"/><circle cx="9" cy="15" r="1.1" fill="currentColor"/></svg>',
+    timer: '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l2.5 1.5M9.5 2.5h5"/></svg>',
+    list: '<svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>',
+    close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    next: '<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4.5 7h15M10 11v6M14 11v6M6 7l1 12a1.5 1.5 0 0 0 1.5 1.4h7A1.5 1.5 0 0 0 17 19l1-12M9 7V4.5h6V7"/></svg>',
     flame: '<svg viewBox="0 0 24 24"><path d="M12 21c-3.9 0-6.5-2.6-6.5-6.2 0-3.6 3-5.6 3.6-9.3 2.4 1.4 3.6 3.4 3.6 5.5 1-.6 1.7-1.7 1.9-2.9 2 1.6 3.9 4 3.9 6.7 0 3.6-2.6 6.2-6.5 6.2z"/></svg>',
   };
 
@@ -34,7 +44,20 @@
     filterCat: "",
     filterTag: "",
     detail: { servings: null, seg: "ing", checked: {}, stepsDone: {}, cook: false },
+    sort: "new",        // new | az | quick
+    cookStep: 0,
+    timers: [],         // {id, label, end, total, done}
+    shopping: [],       // {id, name, qty, unit, recipeId, recipe, done}
   };
+
+  // Small local store (shopping list, sort order). Lives in the app's own storage on the phone.
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem("rb_ui_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem("rb_ui_" + k, JSON.stringify(v)); } catch (e) {} },
+  };
+  state.shopping = LS.get("shopping", []);
+  state.sort = LS.get("sort", "new");
+  function haptic(ms) { try { if (A.vibrate) A.vibrate(ms || 12); else if (navigator.vibrate) navigator.vibrate(ms || 12); } catch (e) {} }
 
   // ------------------------------------------------------------------ data
   function loadRecipes() {
@@ -101,16 +124,32 @@
   }
 
   // ------------------------------------------------------------------ render root
+  // The tab bar is drawn here (not in index.html) so the Android and iPhone versions stay the same.
+  function renderTabbar() {
+    const bar = document.getElementById("tabbar");
+    const open = state.shopping.filter((i) => !i.done).length;
+    const tab = (id, icon, label, extra) => `<button data-tab="${id}" class="${state.tab === id ? "on" : ""}">${icon}${extra || ""}<span>${label}</span></button>`;
+    bar.innerHTML = tab("home", ICON.home, "Home") + tab("search", ICON.search, "Zoeken")
+      + `<button data-tab="add" class="add" aria-label="Recept toevoegen">${ICON.plus}</button>`
+      + tab("favorites", ICON.heart, "Favorieten")
+      + tab("shopping", ICON.cart, "Boodschappen", open ? `<i class="badge">${open > 99 ? "99+" : open}</i>` : "");
+  }
+
   function render() {
     const top = state.stack[state.stack.length - 1];
     document.body.classList.toggle("detail", !!top);
-    document.querySelectorAll("#tabbar button[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
+    document.body.classList.toggle("cooking", !!(top && top.type === "cook"));
+    renderTabbar();
+    renderTimers();
     if (top && top.type === "recipe") return renderRecipe(top.id);
+    if (top && top.type === "cook") return renderCook(top.id);
     if (top && top.type === "edit") return renderEdit(top.id);
-    if (!state.settings.apiKey && state.tab !== "settings") return renderWelcome();
+    if (top && top.type === "settings") return renderSettings();
+    if (!state.settings.apiKey) return renderWelcome();
     if (state.tab === "home") return renderHome();
     if (state.tab === "search") return renderSearch(false);
     if (state.tab === "favorites") return renderSearch(true);
+    if (state.tab === "shopping") return renderShopping();
     if (state.tab === "settings") return renderSettings();
   }
 
@@ -121,12 +160,31 @@
 
   function jobsHtml() {
     if (!state.jobs.length) return pasteBar();
-    return `<div class="jobs">${state.jobs.map((j) => `
-      <div class="job ${j.status === "error" ? "error" : ""}">
-        <div class="spin">${j.status === "error" ? "!" : ""}</div>
-        <div class="txt"><b>${j.status === "error" ? "Niet gelukt" : "Recept toevoegen"} · ${esc(j.source)}</b>
-          <small>${esc(j.status === "error" ? j.error : j.stage + "…")}</small></div>
-        ${j.status === "error" ? `<div class="acts"><button data-retry="${j.id}">Opnieuw</button><button data-remove="${j.id}">✕</button></div>` : ""}
+    const at = (t) => { const d = new Date(t); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+    return `<div class="jobs">${state.jobs.map((j) => j.status === "waiting" ? `
+      <div class="job waiting">
+        <div class="job-top"><div class="spin">⏳</div>
+          <div class="txt"><b>Wacht op Gemini · ${esc(j.source)}</b>
+            <small>Gemini is nu druk. De app probeert het ${j.nextTry ? "om " + at(j.nextTry) + " " : ""}vanzelf opnieuw, ook als de app dicht is. Je krijgt een melding als het recept erin staat.</small></div></div>
+        <div class="acts">
+          <button class="go" data-retry="${j.id}">Nu proberen</button>
+          ${j.url ? `<button data-url="${esc(j.url)}">Bekijk post</button>` : ""}
+          <button data-remove="${j.id}" aria-label="Weghalen">Weghalen</button>
+        </div>
+      </div>` : j.status === "error" ? `
+      <div class="job error">
+        <div class="job-top"><div class="spin">!</div>
+          <div class="txt"><b>Niet gelukt · ${esc(j.source)}</b><small>${esc(j.error)}</small></div></div>
+        <div class="acts">
+          <button class="go" data-retry="${j.id}">Opnieuw proberen</button>
+          ${j.url ? `<button data-url="${esc(j.url)}">Bekijk post</button>` : ""}
+          <button data-remove="${j.id}" aria-label="Weghalen">Weghalen</button>
+        </div>
+      </div>` : `
+      <div class="job">
+        <div class="job-top"><div class="spin"></div>
+          <div class="txt"><b>Recept toevoegen · ${esc(j.source)}</b><small>${esc(j.stage)}…</small></div></div>
+        <div class="bar"><i></i></div>
       </div>`).join("")}</div>${pasteBar()}`;
   }
 
@@ -155,7 +213,8 @@
   function renderHome() {
     const R = state.recipes;
     if (!R.length) {
-      $app.innerHTML = `<div class="topbar"><div class="brand">Recepten<b>boek</b></div></div>${jobsHtml()}
+      $app.innerHTML = `<div class="topbar"><div class="brand">Recepten<b>boek</b></div>
+        <button class="icon-btn" data-action="settings" aria-label="Instellingen">${ICON.gear}</button></div>${jobsHtml()}
         <div class="empty fade-in"><div class="big">📖</div><h2>Je boek is nog leeg</h2>
           <p>${WEB ? "Zie je een lekker recept op Instagram, YouTube of een website? Tik op <b>Delen</b> en kies de Opdracht <b>Receptenboek</b>. Open daarna deze app en tik op <b>Recept plakken</b>."
             : "Zie je een lekker recept op Instagram, YouTube, TikTok of een website? Tik op <b>Delen</b> en kies <b>Receptenboek</b>. De rest gaat vanzelf."}</p>
@@ -166,7 +225,8 @@
     const hero = R.find((r) => r.image) || R[0];
     const hm = minutes(hero);
     let html = `<div class="topbar over"><div class="brand">Recepten<b>boek</b></div>
-        <button class="icon-btn" data-tab-go="search">${ICON.search}</button></div>
+        <button class="icon-btn" data-tab-go="search" aria-label="Zoeken">${ICON.search}</button>
+        <button class="icon-btn" data-action="settings" aria-label="Instellingen">${ICON.gear}</button></div>
       <section class="hero fade-in" data-open="${hero.id}">
         <div class="img" ${imgStyle(hero)}></div>${hero.image ? "" : `<div class="placeholder">${CAT_EMOJI[hero.category] || "🍽️"}</div>`}
         <div class="content">
@@ -176,7 +236,13 @@
           <div class="actions"><button class="btn primary" data-open="${hero.id}">${ICON.play} Koken</button>
             <button class="btn ghost" data-fav="${hero.id}">${ICON.heart} ${hero.favorite ? "Bewaard" : "Favoriet"}</button></div>
         </div>
-      </section>${jobsHtml()}`;
+      </section>${jobsHtml()}
+      <section class="today">
+        <div class="greet"><small>${greeting()}</small><h2>Wat eten we vandaag?</h2></div>
+        <button class="btn surprise" data-action="surprise">${ICON.dice} Verras me</button>
+      </section>
+      <div class="chips cat-chips">${CATEGORIES.filter((c) => R.some((r) => r.category === c)).map((c) =>
+        `<button class="chip" data-more="cat:${esc(c)}">${CAT_EMOJI[c]} ${esc(c)} <em>${R.filter((r) => r.category === c).length}</em></button>`).join("")}</div>`;
 
     html += rowHtml("Net toegevoegd", R.slice(0, 12), { wide: true });
     html += rowHtml("Jouw favorieten", R.filter((r) => r.favorite), { more: "fav" });
@@ -184,6 +250,26 @@
     CATEGORIES.forEach((c) => { html += rowHtml(c, R.filter((r) => r.category === c), { more: "cat:" + c }); });
 
     $app.innerHTML = html;
+  }
+
+  function greeting() {
+    const h = new Date().getHours();
+    return h < 6 ? "Goedenacht" : h < 12 ? "Goedemorgen" : h < 18 ? "Goedemiddag" : "Goedenavond";
+  }
+
+  // A random recipe, preferring ones that fit the time of day and that you have not cooked from lately.
+  function surprise() {
+    const R = state.recipes;
+    if (!R.length) return;
+    const h = new Date().getHours();
+    let pool = R.filter((r) => h >= 16 ? ["Hoofdgerecht", "Voorgerecht"].includes(r.category) : true);
+    if (pool.length < 2) pool = R;
+    const last = LS.get("lastSurprise", "");
+    if (pool.length > 1) pool = pool.filter((r) => r.id !== last);
+    const r = pool[Math.floor(Math.random() * pool.length)];
+    LS.set("lastSurprise", r.id);
+    haptic(18);
+    openRecipe(r.id);
   }
 
   // ------------------------------------------------------------------ welcome
@@ -213,16 +299,26 @@
     if (state.filterCat === "__inc") list = list.filter(incomplete);
     else if (state.filterCat) list = list.filter((r) => r.category === state.filterCat);
     if (state.filterTag) list = list.filter((r) => (r.tags || []).includes(state.filterTag));
-    if (q) list = list.filter((r) => [r.title, r.description, r.cuisine, r.category, (r.tags || []).join(" "),
-      (r.ingredients || []).map((i) => i.name).join(" "), r.author].join(" ").toLowerCase().includes(q));
+    if (q) {
+      // Every word must match somewhere ("kip curry" finds "Thaise groene curry met kip"); title hits first.
+      const words = q.split(/\s+/).filter(Boolean);
+      const hay = (r) => [r.title, r.description, r.cuisine, r.category, (r.tags || []).join(" "),
+        (r.ingredients || []).map((i) => i.name).join(" "), r.author, r.notes].join(" ").toLowerCase();
+      list = list.filter((r) => { const h = hay(r); return words.every((w) => h.includes(w)); });
+      list.sort((a, b) => (b.title || "").toLowerCase().includes(q) - (a.title || "").toLowerCase().includes(q));
+    }
+    if (state.sort === "az") list = list.slice().sort((a, b) => (a.title || "").localeCompare(b.title || "", "nl"));
+    else if (state.sort === "quick") list = list.slice().sort((a, b) => (minutes(a) || 999) - (minutes(b) || 999));
     const cats = CATEGORIES.filter((c) => state.recipes.some((r) => r.category === c && (!favOnly || r.favorite)));
     $app.innerHTML = `<h1 class="page-title">${favOnly ? "Favorieten" : "Zoeken"}</h1>
       <div class="searchbox">${ICON.search}<input id="q" type="search" placeholder="Gerecht, ingrediënt of tag" value="${esc(state.query)}"></div>
       ${cats.length ? `<div class="chips">${["", ...cats].map((c) => `<button class="chip ${state.filterCat === c ? "on" : ""}" data-cat="${esc(c)}">${c ? (CAT_EMOJI[c] || "") + " " + esc(c) : "Alles"}</button>`).join("")}${hasInc ? `<button class="chip ${state.filterCat === "__inc" ? "on" : ""}" data-cat="__inc">⚠️ Niet compleet</button>` : ""}</div>` : ""}
       ${tags.length ? `<div class="chips">${tags.map((t) => `<button class="chip ${state.filterTag === t ? "on" : ""}" data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</div>` : ""}
-      <div class="count">${list.length} ${list.length === 1 ? "recept" : "recepten"}</div>
+      <div class="count-row"><div class="count">${list.length} ${list.length === 1 ? "recept" : "recepten"}</div>
+        <div class="sort">${[["new", "Nieuwste"], ["az", "A–Z"], ["quick", "Snelste"]].map(([k, l]) => `<button class="${state.sort === k ? "on" : ""}" data-sort="${k}">${l}</button>`).join("")}</div></div>
       ${list.length ? `<div class="grid">${list.map((r) => poster(r)).join("")}</div>`
-        : `<div class="empty">${favOnly && !q ? "Tik op het hartje bij een recept om het hier te bewaren." : "Niets gevonden."}</div>`}`;
+        : `<div class="empty small"><div class="big">${favOnly && !q ? "🤍" : "🔍"}</div>${favOnly && !q ? "Tik op het hartje bij een recept om het hier te bewaren." : `Niets gevonden${q ? ` voor "${esc(state.query)}"` : ""}.`}
+            ${q || state.filterCat || state.filterTag ? `<div style="margin-top:14px"><button class="btn" data-action="clear-filters">Filters wissen</button></div>` : ""}</div>`}`;
     const input = document.getElementById("q");
     input.addEventListener("input", () => {
       state.query = input.value;
@@ -270,7 +366,7 @@
       if (g.group) stepHtml += `<div class="group-title">${esc(g.group)}</div>`;
       g.items.forEach((s) => {
         const k = n++;
-        stepHtml += `<button class="step ${d.stepsDone[k] ? "done" : ""}" data-step="${k}"><span class="n">${k + 1}</span><p>${esc(s.text)}${isEst(s) ? ` <em class="est-tag">aangevuld</em>` : ""}</p></button>`;
+        stepHtml += `<div class="step ${d.stepsDone[k] ? "done" : ""}" data-step="${k}"><span class="n">${d.stepsDone[k] ? ICON.check : k + 1}</span><p>${stepText(s.text)}${isEst(s) ? ` <em class="est-tag">aangevuld</em>` : ""}</p></div>`;
       });
     });
 
@@ -305,9 +401,11 @@
           ${base ? `<div class="servings"><span class="lbl">Voor ${d.servings} ${d.servings === 1 ? "persoon" : "personen"}</span>
             <div class="stepper"><button data-serv="-1">−</button><b>${d.servings}</b><button data-serv="1">+</button></div></div>` : ""}
           ${ingHtml || '<p class="desc">Geen ingrediënten gevonden.</p>'}
+          ${ings.length ? `<button class="btn block cart-btn" data-action="to-cart">${ICON.cart} Op mijn boodschappenlijst</button>` : ""}
         </div>
         <div class="${d.seg === "steps" ? "" : "hidden"}">
-          <button class="btn block ${d.cook ? "primary" : ""}" data-action="cook" style="margin-bottom:6px">${ICON.flame} ${d.cook ? "Kookmodus aan: scherm blijft aan" : "Kookmodus (scherm blijft aan)"}</button>
+          ${steps.length ? `<button class="btn block primary" data-action="cook" style="margin-bottom:6px">${ICON.flame} Start met koken, stap voor stap</button>
+          <p class="hint-line">Tik op een tijd zoals <span class="timer-chip demo">${ICON.timer}10 min</span> om een kookwekker te zetten.</p>` : ""}
           ${stepHtml || '<p class="desc">Geen stappen gevonden.</p>'}
         </div>
 
@@ -324,6 +422,22 @@
 
     const notes = document.getElementById("notes");
     notes.addEventListener("change", () => { r.notes = notes.value; save(r); toast("Notitie bewaard"); });
+  }
+
+  // Durations in a step become tappable kitchen timers.
+  const DUR = /(\d+(?:[.,]\d+)?)(?:\s*(?:-|–|à|tot|of)\s*(\d+(?:[.,]\d+)?))?\s*(minuten|minuutjes|minuut|min\b\.?|uur|uren|seconden|sec\b\.?)|(een\s+)?(kwartier|half\s+uur|halfuur)/gi;
+  function stepText(text) {
+    return esc(text).replace(DUR, (all, a, b, unit, een, word) => {
+      let sec;
+      if (word) sec = /kwart/i.test(word) ? 900 : 1800;
+      else {
+        const n = parseFloat((b || a).replace(",", "."));
+        const u = unit.toLowerCase();
+        sec = Math.round(n * (u.startsWith("u") ? 3600 : u.startsWith("s") ? 1 : 60));
+      }
+      if (!sec || sec > 24 * 3600) return all;
+      return `<button class="timer-chip" data-timer="${sec}" data-label="${esc(all)}">${ICON.timer}${all}</button>`;
+    });
   }
 
   function recipeAsText(r) {
@@ -422,10 +536,157 @@
     toast("Opgeslagen");
   }
 
+  // ------------------------------------------------------------------ cook mode (one step at a time)
+  function stepsOf(r) { return (r.steps || []).map((s) => (typeof s === "string" ? { text: s, group: "" } : s)); }
+
+  function renderCook(id) {
+    const r = byId(id);
+    if (!r) { state.stack.pop(); return render(); }
+    const steps = stepsOf(r);
+    const i = Math.max(0, Math.min(state.cookStep, steps.length - 1));
+    state.cookStep = i;
+    const s = steps[i] || { text: "" };
+    const last = i === steps.length - 1;
+    // Ingredients that this step mentions, as a reminder of the amounts.
+    const factor = r.servings && state.detail.servings ? state.detail.servings / r.servings : 1;
+    const low = (s.text || "").toLowerCase();
+    const stem = (w) => w.replace(/(jes|tjes|en|s|e)$/, "");
+    const stepWords = low.split(/[^a-zà-ÿ]+/).filter((w) => w.length >= 4).map(stem).filter((w) => w.length >= 4);
+    const used = (r.ingredients || []).filter((g) => {
+      const name = (g.name || "").toLowerCase();
+      const words = name.split(/[^a-zà-ÿ]+/).filter((w) => w.length > 3).map(stem);
+      return words.some((w) => w.length >= 4 && low.includes(w)) || stepWords.some((w) => name.includes(w));
+    });
+    $app.innerHTML = `<div class="cook fade-in">
+      <div class="cook-top">
+        <button class="icon-btn" data-action="back" aria-label="Stoppen">${ICON.close}</button>
+        <div class="cook-title"><small>Stap ${i + 1} van ${steps.length}</small><b>${esc(r.title)}</b></div>
+        <button class="icon-btn" data-action="cook-ings" aria-label="Ingrediënten">${ICON.list}</button>
+      </div>
+      <div class="cook-progress">${steps.map((_, k) => `<i class="${k < i ? "past" : k === i ? "now" : ""}"></i>`).join("")}</div>
+      <div class="cook-body">
+        ${s.group ? `<div class="group-title">${esc(s.group)}</div>` : ""}
+        <p class="cook-step">${stepText(s.text)}</p>
+        ${used.length ? `<div class="cook-uses"><small>Hierbij nodig</small>${used.map((g) => {
+          const q = g.quantity != null ? fmtQty(g.quantity * factor, g.unit) + " " + (g.unit || "") : "";
+          return `<span>${q ? `<b>${esc(q.trim())}</b> ` : ""}${esc(g.name)}</span>`; }).join("")}</div>` : ""}
+      </div>
+      <div class="cook-nav">
+        <button class="btn" data-action="cook-prev" ${i === 0 ? "disabled" : ""}>${ICON.back} Vorige</button>
+        <button class="btn primary" data-action="${last ? "cook-done" : "cook-next"}">${last ? `${ICON.check} Klaar!` : `Volgende ${ICON.next}`}</button>
+      </div>
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ kitchen timers
+  let timerTick = null;
+  function fmtClock(sec) {
+    sec = Math.max(0, Math.ceil(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+  }
+  function startTimer(sec, label) {
+    const recipe = (state.stack.length && byId(state.stack[state.stack.length - 1].id) || {}).title || "";
+    state.timers.push({ id: "t" + Date.now(), label: label + (recipe ? " · " + recipe : ""), end: Date.now() + sec * 1000, total: sec, done: false });
+    A.keepScreenOn(true);
+    haptic(20);
+    toast("Kookwekker gezet: " + label);
+    renderTimers();
+  }
+  function beep() {
+    try {
+      const C = window.AudioContext || window.webkitAudioContext;
+      const ctx = beep.ctx || (beep.ctx = new C());
+      [0, 0.35, 0.7].forEach((t) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.0001, ctx.currentTime + t);
+        g.gain.exponentialRampToValueAtTime(0.4, ctx.currentTime + t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + t + 0.28);
+        o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.3);
+      });
+    } catch (e) {}
+  }
+  function renderTimers() {
+    let dock = document.getElementById("timers");
+    if (!dock) { dock = document.createElement("div"); dock.id = "timers"; document.body.appendChild(dock); }
+    const now = Date.now();
+    state.timers.forEach((t) => {
+      if (!t.done && t.end <= now) { t.done = true; beep(); haptic(700); toast("⏰ Klaar: " + t.label); }
+    });
+    dock.innerHTML = state.timers.map((t) => {
+      const left = (t.end - now) / 1000;
+      const pct = t.done ? 100 : Math.min(100, 100 - (left / t.total) * 100);
+      return `<div class="timer ${t.done ? "ring" : ""}"><i style="width:${pct}%"></i>
+        <span class="t-time">${t.done ? "Klaar!" : fmtClock(left)}</span><span class="t-label">${esc(t.label)}</span>
+        <button data-timer-stop="${t.id}" aria-label="Stoppen">${ICON.close}</button></div>`;
+    }).join("");
+    document.body.classList.toggle("has-timers", state.timers.length > 0);
+    if (state.timers.length && !timerTick) timerTick = setInterval(renderTimers, 500);
+    if (!state.timers.length && timerTick) { clearInterval(timerTick); timerTick = null; }
+  }
+
+  // ------------------------------------------------------------------ shopping list
+  function saveShopping() { LS.set("shopping", state.shopping); }
+  function addToCart(r) {
+    const factor = r.servings && state.detail.servings ? state.detail.servings / r.servings : 1;
+    let n = 0;
+    (r.ingredients || []).forEach((g) => {
+      const name = (g.name || "").trim();
+      if (!name) return;
+      const qty = g.quantity != null && !isNaN(g.quantity) ? g.quantity * factor : null;
+      const unit = qty != null ? (g.unit || "") : "";
+      // Same product with the same unit and still open: add up instead of listing it twice.
+      const same = state.shopping.find((x) => !x.done && x.name.toLowerCase() === name.toLowerCase() && (x.unit || "") === unit);
+      if (same) { if (qty != null && same.qty != null) same.qty += qty; else if (qty != null) same.qty = qty; same.recipe = same.recipe && same.recipe !== r.title ? "meerdere recepten" : r.title; }
+      else state.shopping.push({ id: "s" + Date.now() + "_" + n, name, qty, unit, recipeId: r.id, recipe: r.title, done: false });
+      n++;
+    });
+    saveShopping();
+    renderTabbar();
+    haptic(15);
+    toast(n + " ingrediënten op je boodschappenlijst");
+  }
+
+  function renderShopping() {
+    const open = state.shopping.filter((i) => !i.done), done = state.shopping.filter((i) => i.done);
+    const item = (i) => `<button class="shop-item ${i.done ? "done" : ""}" data-shop="${i.id}">
+        <span class="box">${ICON.check}</span>
+        <span class="name">${i.qty != null ? `<b>${esc(fmtQty(i.qty, i.unit))} ${esc(i.unit || "")}</b> ` : ""}${esc(i.name)}
+          ${i.recipe ? `<small>${esc(i.recipe)}</small>` : ""}</span></button>`;
+    $app.innerHTML = `<h1 class="page-title">Boodschappen</h1>
+      <div class="shop-add"><input id="shop-new" placeholder="Iets toevoegen, bijv. 1 l melk" enterkeyhint="done" autocomplete="off">
+        <button class="btn primary" data-action="shop-add" aria-label="Toevoegen">${ICON.plus}</button></div>
+      ${state.shopping.length ? `
+        <div class="shop-list">${open.map(item).join("")}</div>
+        ${done.length ? `<div class="shop-done-head"><span>In je mandje (${done.length})</span><button data-action="shop-clear">Weghalen</button></div>
+          <div class="shop-list">${done.map(item).join("")}</div>` : ""}
+        <div class="btn-row shop-actions"><button class="btn" data-action="shop-share">${ICON.share} Delen</button>
+          <button class="btn danger" data-action="shop-empty">${ICON.trash} Leegmaken</button></div>`
+      : `<div class="empty small fade-in"><div class="big">🛒</div><h2>Je lijst is leeg</h2>
+          <p>Open een recept en tik bij de ingrediënten op <b>Op mijn boodschappenlijst</b>. Hoeveelheden worden aangepast aan het aantal personen dat je kiest.</p></div>`}`;
+    const inp = document.getElementById("shop-new");
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addShopLine(); } });
+  }
+  function addShopLine() {
+    const inp = document.getElementById("shop-new");
+    const t = inp.value.trim();
+    if (!t) return;
+    const g = lineToIng(t, "");
+    state.shopping.unshift({ id: "s" + Date.now(), name: g.name || t, qty: g.quantity, unit: g.quantity != null ? g.unit : "", recipe: "", done: false });
+    saveShopping();
+    render();
+    const i2 = document.getElementById("shop-new"); if (i2) i2.focus();
+  }
+  function shoppingAsText() {
+    return "Boodschappen:\n" + state.shopping.filter((i) => !i.done)
+      .map((i) => "- " + (i.qty != null ? fmtQty(i.qty, i.unit) + " " + (i.unit || "") + " " : "") + i.name).join("\n").replace(/  +/g, " ");
+  }
+
   // ------------------------------------------------------------------ settings
   function renderSettings() {
     const s = state.settings;
-    $app.innerHTML = `<h1 class="page-title">Instellingen</h1>
+    $app.innerHTML = `<div class="topbar"><button class="icon-btn" data-action="back" aria-label="Terug">${ICON.back}</button><div class="brand">Instellingen</div></div>
       <div class="section"><h3>Gemini API-sleutel</h3>
         <p>Gratis aan te maken bij <a data-url="https://aistudio.google.com/apikey">Google AI Studio</a>. De sleutel blijft alleen op je telefoon.</p>
         <div class="field"><input id="s-key" type="password" value="${esc(s.apiKey || "")}" placeholder="AIza…" autocomplete="off" spellcheck="false"></div>
@@ -471,6 +732,8 @@
       <button class="btn block" data-action="add-pick">Kies screenshots of een video</button>`);
     setTimeout(() => {
       const t = document.getElementById("add-text");
+      const clip = A.getClipboard ? String(A.getClipboard() || "").trim() : "";
+      if (clip && /^https?:\/\//.test(clip) && !t.value) { t.value = clip; t.select(); return; }
       if (navigator.clipboard && navigator.clipboard.readText) {
         navigator.clipboard.readText().then((c) => { if (c && /^https?:\/\//.test(c.trim()) && !t.value) t.value = c.trim(); }).catch(() => {});
       }
@@ -479,17 +742,30 @@
 
   // ------------------------------------------------------------------ events
   document.addEventListener("click", (e) => {
-    const el = e.target.closest("[data-open],[data-fav],[data-action],[data-tab],[data-tab-go],[data-more],[data-cat],[data-tag],[data-retry],[data-remove],[data-seg],[data-serv],[data-ing],[data-step],[data-url]");
+    const el = e.target.closest("[data-timer],[data-timer-stop],[data-shop],[data-sort],[data-open],[data-fav],[data-action],[data-tab],[data-tab-go],[data-more],[data-cat],[data-tag],[data-retry],[data-remove],[data-seg],[data-serv],[data-ing],[data-step],[data-url]");
     if (!el) { if (e.target.id === "sheet-backdrop") closeSheet(); return; }
     const ds = el.dataset;
 
+    if (ds.timer) { e.stopPropagation(); return startTimer(parseInt(ds.timer, 10), ds.label); }
+    if (ds.timerStop) {
+      state.timers = state.timers.filter((t) => t.id !== ds.timerStop);
+      if (!state.timers.length && !state.detail.cook) A.keepScreenOn(false);
+      return renderTimers();
+    }
+    if (ds.shop) {
+      const it = state.shopping.find((x) => x.id === ds.shop);
+      if (it) { it.done = !it.done; saveShopping(); haptic(10); }
+      return render();
+    }
+    if (ds.sort) { state.sort = ds.sort; LS.set("sort", state.sort); return render(); }
     if (ds.fav) { e.stopPropagation(); const r = byId(ds.fav); r.favorite = !r.favorite; save(r); toast(r.favorite ? "Bewaard bij favorieten" : "Uit favorieten"); return render(); }
     if (ds.open) return openRecipe(ds.open);
     if (ds.url) return A.openUrl(ds.url);
-    if (ds.retry) return A.retryJob(ds.retry);
+    if (ds.retry) { A.retryJob(ds.retry); return toast("Opnieuw proberen…"); }
     if (ds.remove) return A.removeJob(ds.remove);
     if (ds.tab) {
       if (ds.tab === "add") return openAdd();
+      if (state.stack.some((x) => x.type === "cook")) A.keepScreenOn(state.timers.length > 0);
       state.tab = ds.tab; state.stack = []; state.filterCat = ""; state.filterTag = "";
       render(); return window.scrollTo(0, 0);
     }
@@ -504,8 +780,8 @@
     if (ds.tag !== undefined) { state.filterTag = state.filterTag === ds.tag ? "" : ds.tag; return render(); }
     if (ds.seg) { state.detail.seg = ds.seg; return render(); }
     if (ds.serv) { state.detail.servings = Math.max(1, state.detail.servings + parseInt(ds.serv, 10)); return render(); }
-    if (ds.ing !== undefined) { state.detail.checked[ds.ing] = !state.detail.checked[ds.ing]; el.classList.toggle("done"); return; }
-    if (ds.step !== undefined) { state.detail.stepsDone[ds.step] = !state.detail.stepsDone[ds.step]; el.classList.toggle("done"); return; }
+    if (ds.ing !== undefined) { state.detail.checked[ds.ing] = !state.detail.checked[ds.ing]; el.classList.toggle("done"); haptic(8); return; }
+    if (ds.step !== undefined) { state.detail.stepsDone[ds.step] = !state.detail.stepsDone[ds.step]; haptic(8); return render(); }
 
     const top = state.stack[state.stack.length - 1];
     switch (ds.action) {
@@ -515,9 +791,38 @@
       case "add-submit": {
         const t = document.getElementById("add-text").value.trim();
         if (!t) return toast("Plak eerst een link of tekst");
-        A.submitText(t); closeSheet(); state.tab = "home"; state.stack = []; render(); window.scrollTo(0, 0);
-        return toast("Recept wordt toegevoegd…");
+        const res = String(A.submitText(t) || "started");
+        closeSheet();
+        if (res.startsWith("saved:")) { toast("Dit recept staat al in je boek"); return App.openRecipeById(res.slice(6)); }
+        state.tab = "home"; state.stack = []; loadJobs(); render(); window.scrollTo(0, 0);
+        return toast(res === "busy" ? "Dit recept wordt al toegevoegd" : res === "retried" ? "Opnieuw proberen…" : "Recept wordt toegevoegd…");
       }
+      case "settings": state.stack.push({ type: "settings" }); render(); return window.scrollTo(0, 0);
+      case "surprise": return surprise();
+      case "clear-filters": state.query = ""; state.filterCat = ""; state.filterTag = ""; return render();
+      case "to-cart": return addToCart(byId(top.id));
+      case "cook-prev": state.cookStep--; haptic(8); render(); return window.scrollTo(0, 0);
+      case "cook-next": state.cookStep++; haptic(8); render(); return window.scrollTo(0, 0);
+      case "cook-done": {
+        state.stack.pop(); state.detail.cook = false;
+        if (!state.timers.length) A.keepScreenOn(false);
+        haptic(30); render(); return toast("Eet smakelijk! 🍽️");
+      }
+      case "cook-ings": {
+        const r = byId(top.id);
+        const f = r.servings && state.detail.servings ? state.detail.servings / r.servings : 1;
+        openSheet(`<h2>Ingrediënten</h2><p>Voor ${state.detail.servings || r.servings || "?"} personen</p>
+          <div class="sheet-ings">${(r.ingredients || []).map((g) => `<div><b>${esc(g.quantity != null ? fmtQty(g.quantity * f, g.unit) + " " + (g.unit || "") : "")}</b><span>${esc(g.name)}</span></div>`).join("")}</div>`);
+        return;
+      }
+      case "shop-add": return addShopLine();
+      case "shop-clear": state.shopping = state.shopping.filter((i) => !i.done); saveShopping(); return render();
+      case "shop-share": return A.shareText(shoppingAsText());
+      case "shop-empty":
+        openSheet(`<h2>Lijst leegmaken?</h2><p>Alle ${state.shopping.length} items gaan van je boodschappenlijst.</p>
+          <div class="btn-row"><button class="btn" data-action="close-sheet">Annuleren</button><button class="btn primary" style="background:var(--danger)" data-action="shop-empty-ok">Leegmaken</button></div>`);
+        return;
+      case "shop-empty-ok": state.shopping = []; saveShopping(); closeSheet(); return render();
       case "add-pick": { const t = document.getElementById("add-text").value.trim(); closeSheet(); state.tab = "home"; render(); return A.pickImages(t); }
       case "save-key": {
         const k = document.getElementById("w-key").value.trim();
@@ -533,7 +838,14 @@
       case "export": return A.exportBackup();
       case "import": return A.importBackup();
       case "share": return A.shareText(recipeAsText(byId(top.id)));
-      case "cook": state.detail.cook = !state.detail.cook; A.keepScreenOn(state.detail.cook); return render();
+      case "cook": {
+        // Start at the first step that is not ticked off yet.
+        const steps = stepsOf(byId(top.id));
+        let first = steps.findIndex((_, k) => !state.detail.stepsDone[k]);
+        state.cookStep = first < 0 ? 0 : first;
+        state.detail.cook = true; A.keepScreenOn(true);
+        state.stack.push({ type: "cook", id: top.id }); render(); return window.scrollTo(0, 0);
+      }
       case "edit": state.stack.push({ type: "edit", id: top.id }); render(); return window.scrollTo(0, 0);
       case "save-edit": return saveEdit(top.id);
       case "pick-type": {
@@ -565,7 +877,7 @@
     if (document.body.classList.contains("sheet-open")) { closeSheet(); return true; }
     if (state.stack.length) {
       const top = state.stack.pop();
-      if (top.type === "recipe") { A.keepScreenOn(false); state.detail.cook = false; }
+      if (top.type === "cook" || top.type === "recipe") { state.detail.cook = false; if (!state.timers.length) A.keepScreenOn(false); }
       render();
       return true;
     }

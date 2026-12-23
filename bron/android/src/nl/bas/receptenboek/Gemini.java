@@ -13,7 +13,10 @@ public class Gemini {
     static final String BASE = "https://generativelanguage.googleapis.com";
 
     static class GeminiException extends Exception {
-        GeminiException(String m) { super(m); }
+        /** True for "busy, try again later" (overloaded, time-out, per-minute limit), false for real problems. */
+        final boolean temporary;
+        GeminiException(String m) { this(m, false); }
+        GeminiException(String m, boolean temporary) { super(m); this.temporary = temporary; }
     }
 
     static final String SYSTEM = String.join("\n",
@@ -106,30 +109,46 @@ public class Gemini {
         Map<String, String> h = new HashMap<String, String>();
         h.put("Content-Type", "application/json; charset=utf-8");
         h.put("x-goog-api-key", apiKey);
-        // The free Flash models are sometimes overloaded (503) or simply never answer. Don't wait minutes:
-        // give the chosen model a limited time, then fall back to Flash-Lite, which has its own quota and is fast.
+        // The free Flash models are often overloaded (503) or simply never answer. Try the chosen model and
+        // Flash-Lite (its own capacity and quota) in turns, and wait a little longer between rounds.
         String[] models = model.equals(FALLBACK_MODEL) ? new String[]{model} : new String[]{model, FALLBACK_MODEL};
         boolean media = hasMedia(parts);
+        long[] pauses = {0, 4000, 12000, 30000};
         Net.Response r = null;
-        for (int k = 0; k < models.length; k++) {
-            boolean lastTry = k == models.length - 1;
-            int timeout = lastTry ? 150000 : (media ? 75000 : 45000);
-            String url = BASE + "/v1beta/models/" + models[k] + ":generateContent";
-            try {
-                r = Net.post(url, h, body.toString().getBytes("UTF-8"), timeout);
-                if (r.code == 400 && (r.text().toLowerCase().contains("thinking") || r.text().contains("mediaResolution") || r.text().contains("media_resolution"))) {
-                    // Model that does not accept these speed settings: try once without them.
-                    gen.remove("thinkingConfig");
-                    gen.remove("mediaResolution");
+        Net.Response lastBad = null;
+        boolean timedOut = false;
+        Net.Response otherFailed = null;
+        rounds:
+        for (int round = 0; round < pauses.length; round++) {
+            if (pauses[round] > 0) Thread.sleep(pauses[round] + (long) (Math.random() * 2000));
+            for (int k = 0; k < models.length; k++) {
+                int timeout = round == pauses.length - 1 ? 120000 : (media ? 75000 : 45000);
+                String url = BASE + "/v1beta/models/" + models[k] + ":generateContent";
+                try {
                     r = Net.post(url, h, body.toString().getBytes("UTF-8"), timeout);
+                    if (r.code == 400 && (r.text().toLowerCase().contains("thinking") || r.text().contains("mediaResolution") || r.text().contains("media_resolution"))) {
+                        // Model that does not accept these speed settings: try once without them.
+                        gen.remove("thinkingConfig");
+                        gen.remove("mediaResolution");
+                        r = Net.post(url, h, body.toString().getBytes("UTF-8"), timeout);
+                    }
+                } catch (java.io.IOException e) {
+                    timedOut = true;
+                    r = null;
+                    continue;
                 }
-            } catch (java.io.IOException e) {
-                if (lastTry) throw new GeminiException("Gemini reageert niet (time-out). De gratis servers van Google zijn nu waarschijnlijk erg druk. Probeer het over een tijdje opnieuw.");
-                continue;
+                if (r.code == 200) break rounds;
+                // Model gone, or its daily limit reached: the other model has its own quota.
+                if ((r.code == 404 || r.code == 429 && !isTemporary(r)) && k < models.length - 1) { otherFailed = r; continue; }
+                if (isTemporary(r)) { lastBad = r; continue; }
+                throw new GeminiException(explain(r), false);
             }
-            if (r.code == 200) break;
-            if (!lastTry && (r.code == 429 || r.code == 404 || r.code >= 500)) continue;
-            throw new GeminiException(explain(r));
+        }
+        if (r == null || r.code != 200) {
+            if (lastBad != null) throw new GeminiException(explain(lastBad), true);
+            if (otherFailed != null && r == null) throw new GeminiException(explain(otherFailed), false);
+            if (timedOut) throw new GeminiException("Gemini reageert niet (time-out of geen internet).", true);
+            throw new GeminiException(r == null ? "Gemini gaf geen antwoord" : explain(r), r == null);
         }
         JSONObject resp = new JSONObject(r.text());
         JSONArray cands = resp.optJSONArray("candidates");
@@ -157,14 +176,25 @@ public class Gemini {
         return false;
     }
 
+    /** Overloaded, server trouble or the per-minute limit: worth trying again later. The daily limit is not. */
+    static boolean isTemporary(Net.Response r) {
+        if (r.code >= 500 || r.code == 408) return true;
+        if (r.code == 429) {
+            String t = r.text().toLowerCase();
+            return !(t.contains("perday") || t.contains("per_day") || t.contains("per day") || t.contains("daily"));
+        }
+        return false;
+    }
+
     static String explain(Net.Response r) {
         String msg = "";
         try { msg = new JSONObject(r.text()).getJSONObject("error").optString("message"); } catch (Exception ignored) {}
-        if (r.code == 429) return "De gratis daglimiet van Gemini is bereikt. Probeer het later opnieuw.";
+        if (r.code == 429) return isTemporary(r) ? "Even te veel verzoeken achter elkaar bij Gemini (429)."
+                : "De gratis daglimiet van Gemini is bereikt. Morgen kan het weer.";
         if (r.code == 400 && msg.toLowerCase().contains("api key")) return "Je Gemini API-sleutel klopt niet. Controleer hem bij Instellingen.";
         if (r.code == 403) return "Gemini weigert de sleutel (403). Controleer je API-sleutel bij Instellingen. " + msg;
         if (r.code == 404) return "Het Gemini-model bestaat niet (meer). Pas het model aan bij Instellingen. " + msg;
-        if (r.code >= 500) return "Gemini is even niet bereikbaar (" + r.code + "). Probeer het opnieuw.";
+        if (r.code >= 500) return "Gemini is druk of even niet bereikbaar (" + r.code + ").";
         return "Gemini-fout " + r.code + ": " + msg;
     }
 
@@ -178,16 +208,29 @@ public class Gemini {
         h.put("X-Goog-Upload-Header-Content-Type", mime);
         h.put("Content-Type", "application/json");
         JSONObject meta = new JSONObject().put("file", new JSONObject().put("display_name", "recept-" + System.currentTimeMillis()));
-        Net.Response start = Net.post(BASE + "/upload/v1beta/files", h, meta.toString().getBytes("UTF-8"));
+        Net.Response start = null;
+        long[] pauses = {0, 4000, 12000, 30000};
+        for (int i = 0; i < pauses.length; i++) {
+            if (pauses[i] > 0) Thread.sleep(pauses[i]);
+            try {
+                start = Net.post(BASE + "/upload/v1beta/files", h, meta.toString().getBytes("UTF-8"), 60000);
+            } catch (java.io.IOException e) {
+                if (i == pauses.length - 1) throw new GeminiException("Video uploaden naar Gemini lukt niet (geen verbinding).", true);
+                continue;
+            }
+            if (start.code == 200 || !isTemporary(start)) break;
+        }
         String uploadUrl = start.header("x-goog-upload-url");
-        if (start.code != 200 || uploadUrl == null) throw new GeminiException(explain(start));
+        if (start.code != 200 || uploadUrl == null) throw new GeminiException(explain(start), isTemporary(start));
 
         Map<String, String> h2 = new HashMap<String, String>();
         h2.put("X-Goog-Upload-Offset", "0");
         h2.put("X-Goog-Upload-Command", "upload, finalize");
         h2.put("Content-Type", mime);
-        Net.Response up = Net.postFile(uploadUrl, h2, data);
-        if (up.code != 200) throw new GeminiException("Uploaden van video mislukt: " + explain(up));
+        Net.Response up;
+        try { up = Net.postFile(uploadUrl, h2, data); }
+        catch (java.io.IOException e) { throw new GeminiException("Uploaden van video afgebroken (verbinding).", true); }
+        if (up.code != 200) throw new GeminiException("Uploaden van video mislukt: " + explain(up), isTemporary(up));
         JSONObject file = new JSONObject(up.text()).getJSONObject("file");
         String name = file.getString("name");
         String state = file.optString("state");
